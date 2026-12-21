@@ -12,6 +12,7 @@ window.STOCKTAKE_CONFIG = {
   githubRepo: "printstock-inventory",
   githubBranch: "main",
   inventoryPath: "inventory.json",
+  actualOutputPath: "inventoryactual.json",
   defaultCurrency: "GBP",
 
   // Cooldown (ms) before the SAME barcode can be counted again automatically

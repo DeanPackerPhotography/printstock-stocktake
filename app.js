@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "v2";
+  const APP_VERSION = "v3";
   const CONFIG = Object.assign(
     {
       privateRepoMode: true,
@@ -9,6 +9,7 @@
       githubRepo: "printstock-inventory",
       githubBranch: "main",
       inventoryPath: "inventory.json",
+      actualOutputPath: "inventoryactual.json",
       defaultCurrency: "GBP",
       sameBarcodeCooldownMs: 1800,
       differentBarcodeCooldownMs: 450
@@ -568,6 +569,7 @@
         const barcode = normalizeBarcode(variant.barcode);
         const item = {
           printId: print.id || "",
+          variantId: variant.id || "",
           printName: print.name || "Untitled",
           collection: print.collection || "",
           thumbnail: variant.thumbnail || print.thumbnail || "",
@@ -1147,7 +1149,92 @@
     showStatus(`Downloaded ${filename}`);
   }
 
-  // ---------- Optional Save Counts Directly to Private GitHub Repo ----------
+  // ---------- Save Actual Stock Take to Separate inventoryactual.json on GitHub ----------
+
+  async function fetchFileSha(owner, repo, token, filePath) {
+    const safePath = encodeURIComponent(filePath).replace(/%2F/g, "/");
+    const branch = encodeURIComponent(CONFIG.githubBranch || "main");
+    const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(
+      repo
+    )}/contents/${safePath}?ref=${branch}&_=${Date.now()}`;
+
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json"
+      }
+    });
+
+    if (res.status === 404) return null; // File doesn't exist yet — GitHub will create it
+    if (res.status === 401 || res.status === 403) {
+      const err = new Error("Your saved token lacks access. Tap the padlock icon to enter your Read & Write token.");
+      err.isAuthExpired = true;
+      throw err;
+    }
+    if (!res.ok) {
+      throw new Error(`GitHub check failed (HTTP ${res.status})`);
+    }
+    const payload = await res.json();
+    return payload.sha || null;
+  }
+
+  function buildActualInventoryPayload() {
+    const metrics = computeMetrics();
+    const items = [];
+
+    for (const v of state.flatVariants) {
+      const entry = state.session.counts[v.barcode];
+      const actualQty = entry ? Number(entry.qty) || 0 : 0;
+      const scanned = Boolean(entry && actualQty > 0);
+      if (!v.trackInventory && !scanned) continue;
+
+      const variance = actualQty - v.expectedQty;
+      let status = "uncounted";
+      if (scanned && variance === 0) status = "matched";
+      else if (scanned && variance !== 0) status = "variance";
+
+      items.push({
+        printId: v.printId || "",
+        variantId: v.variantId || "",
+        name: v.printName,
+        size: v.size,
+        sku: v.sku || "",
+        barcode: v.barcode,
+        price: v.price,
+        expectedQty: v.expectedQty,
+        actualQty,
+        variance,
+        status,
+        scanned,
+        lastScannedAt: entry && entry.lastScannedAt ? new Date(entry.lastScannedAt).toISOString() : null
+      });
+    }
+
+    const unknownBarcodes = Object.entries(state.session.unknown)
+      .filter(([, e]) => e && Number(e.qty) > 0)
+      .map(([barcode, e]) => ({
+        barcode,
+        actualQty: Number(e.qty) || 0,
+        lastScannedAt: e.lastScannedAt ? new Date(e.lastScannedAt).toISOString() : null
+      }));
+
+    return {
+      currency: (state.inventory && state.inventory.currency) || CONFIG.defaultCurrency || "GBP",
+      stockTakeStartedAt: state.session.startedAt,
+      savedAt: new Date().toISOString(),
+      sourceInventoryUpdatedAt: (state.inventory && state.inventory.updatedAt) || "",
+      summary: {
+        totalUnitsCounted: metrics.totalUnits,
+        variantsScanned: metrics.variantsScanned,
+        trackedVariantsTotal: items.length,
+        variantsWithVariance: metrics.diffs.length,
+        unknownBarcodesCount: unknownBarcodes.length
+      },
+      items,
+      unknownBarcodes
+    };
+  }
 
   async function saveCountsToGitHub() {
     const creds = loadStoredCreds();
@@ -1156,14 +1243,15 @@
       return;
     }
 
-    const scannedEntries = Object.entries(state.session.counts).filter(([, e]) => e.qty > 0);
-    if (scannedEntries.length === 0) {
-      showError("Scan at least one print before saving counts to GitHub.");
+    const metrics = computeMetrics();
+    if (metrics.totalUnits === 0) {
+      showError("Scan at least one print before saving inventoryactual.json to GitHub.");
       return;
     }
 
+    const targetPath = CONFIG.actualOutputPath || "inventoryactual.json";
     const confirmed = window.confirm(
-      `Update inventory.json on GitHub with your counted quantities for ${scannedEntries.length} scanned variant(s)?\n\n(Uncounted variants will keep their current GitHub quantities. Export CSV first if you want a full backup.)`
+      `Save this stock take (${metrics.totalUnits} units across ${metrics.variantsScanned} scanned variants) to ${targetPath} in ${creds.owner}/${creds.repo}?\n\nYour live inventory.json will NOT be modified.`
     );
     if (!confirmed) return;
 
@@ -1172,57 +1260,51 @@
     clearError();
 
     try {
-      // Fetch latest SHA & inventory so we never overwrite a concurrent SumUp sale
-      const { sha, data } = await fetchInventoryFromGitHub(creds.owner, creds.repo, creds.token);
-      const countMap = new Map(scannedEntries.map(([k, e]) => [normalizeBarcode(k), Number(e.qty) || 0]));
-
-      let updatedVariants = 0;
-      for (const print of data.prints || []) {
-        for (const variant of print.variants || []) {
-          const code = normalizeBarcode(variant.barcode);
-          if (countMap.has(code)) {
-            variant.qty = countMap.get(code);
-            updatedVariants += 1;
-          }
-        }
-      }
-
-      data.updatedAt = new Date().toISOString();
-
-      const path = encodeURIComponent(CONFIG.inventoryPath).replace(/%2F/g, "/");
+      const actualPayload = buildActualInventoryPayload();
+      const contentB64 = encodeUtf8Base64(JSON.stringify(actualPayload, null, 2) + "\n");
+      const safePath = encodeURIComponent(targetPath).replace(/%2F/g, "/");
       const url = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(
         creds.repo
-      )}/contents/${path}`;
+      )}/contents/${safePath}`;
 
-      const res = await fetch(url, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${creds.token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          message: `Stock take update (${updatedVariants} variants)`,
-          content: encodeUtf8Base64(JSON.stringify(data, null, 2) + "\n"),
-          branch: CONFIG.githubBranch || "main",
-          sha
-        })
-      });
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const existingSha = await fetchFileSha(creds.owner, creds.repo, creds.token, targetPath);
+        const body = {
+          message: `Save stock take to ${targetPath} (${metrics.totalUnits} units counted)`,
+          content: contentB64,
+          branch: CONFIG.githubBranch || "main"
+        };
+        if (existingSha) {
+          body.sha = existingSha;
+        }
 
-      if (res.status === 403 || res.status === 401) {
-        throw new Error(
-          "Your saved token is Read-Only. Tap the padlock icon to enter your Read & Write token, or use Export CSV instead."
-        );
-      }
-      if (!res.ok) {
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${creds.token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body)
+        });
+
+        if (res.ok) {
+          showStatus(`Saved ${targetPath} (${metrics.totalUnits} units) to GitHub!`);
+          return;
+        }
+        if (res.status === 409 && attempt < 3) {
+          continue;
+        }
+        if (res.status === 403 || res.status === 401) {
+          throw new Error(
+            "Your saved token is Read-Only. Tap the padlock icon to enter your Read & Write token, or use Export CSV instead."
+          );
+        }
         throw new Error(`GitHub save failed (HTTP ${res.status})`);
       }
-
-      await loadInventory();
-      showStatus(`Saved ${updatedVariants} counted variants to GitHub!`);
     } catch (err) {
-      showError(err.message || "Could not save to GitHub.");
+      showError(err.message || "Could not save inventoryactual.json to GitHub.");
     } finally {
       els.pushGithubBtn.disabled = false;
       els.pushGithubBtn.textContent = "Save to GitHub";
