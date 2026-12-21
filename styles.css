@@ -442,11 +442,18 @@ html[data-portrait-lock="right"] .app-header {
   overflow: hidden;
 }
 
-/* Last Scanned Live Card */
+/* Last Scanned / Pending Accept Card */
 .last-scanned-card {
   border-color: var(--ok-border);
   background: var(--ok-bg);
-  padding: 12px 14px;
+  padding: 13px 14px;
+}
+
+.last-scanned-card.is-pending {
+  border-width: 2px;
+  border-color: var(--emerald);
+  background: var(--surface);
+  box-shadow: 0 4px 16px rgba(5, 150, 105, 0.16);
 }
 
 .last-scanned-card.is-unknown {
@@ -454,7 +461,30 @@ html[data-portrait-lock="right"] .app-header {
   background: var(--out-bg);
 }
 
+.last-scanned-card.is-pending.is-unknown {
+  border-width: 2px;
+  border-color: #dc2626;
+  background: var(--surface);
+}
+
 .last-scanned-card[hidden] { display: none; }
+
+.pending-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.pending-actions .btn-primary-emerald {
+  padding: 12px 14px;
+  font-size: 15px;
+}
+
+.pending-actions .btn-secondary {
+  flex: 0.7;
+  padding: 12px 10px;
+  font-size: 14px;
+}
 
 .last-scanned-row {
   display: flex;

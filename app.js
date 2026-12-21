@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "v1";
+  const APP_VERSION = "v2";
   const CONFIG = Object.assign(
     {
       privateRepoMode: true,
@@ -81,6 +81,7 @@
     },
     activeTab: "scanned",
     showAllRows: false,
+    pendingScan: null,
     lastScanned: null,
     soundEnabled: true,
     audioCtx: null,
@@ -677,11 +678,13 @@
   }
 
   function recordBarcodeScan(rawCode) {
+    if (state.pendingScan) return; // Wait until user taps Accept or Cancel
+
     const code = normalizeBarcode(rawCode);
     if (!code) return;
 
     const now = Date.now();
-    // Smart dual cooldown: longer guard on the SAME barcode, ultra-fast on DIFFERENT barcodes
+    // Grace cooldown after accepting/cancelling so moving the camera away doesn't immediately re-trigger
     if (code === state.lastBarcodeValue && now - state.lastBarcodeAt < CONFIG.sameBarcodeCooldownMs) {
       return;
     }
@@ -707,50 +710,88 @@
 
     state.unknownCandidateCode = "";
     state.unknownCandidateCount = 0;
-    state.lastBarcodeValue = code;
-    state.lastBarcodeAt = now;
-    state.lastAnyScanAt = now;
+
+    // Pause camera immediately so the barcode cannot scan twice while held in place
+    if (state.isCameraRunning && !state.isScannerPaused) {
+      pauseScanner(false);
+    }
 
     if (variant) {
       const key = variant.barcode;
-      const prev = state.session.counts[key] ? Number(state.session.counts[key].qty) || 0 : 0;
-      const nextQty = prev + 1;
-      state.session.counts[key] = { qty: nextQty, lastScannedAt: now };
-      saveSession();
-
+      const alreadyCounted = state.session.counts[key] ? Number(state.session.counts[key].qty) || 0 : 0;
       playSuccessBeep();
       flashScanner(true);
 
-      state.lastScanned = {
+      state.pendingScan = {
         isUnknown: false,
         barcode: key,
         printName: variant.printName,
         size: variant.size,
         thumbnail: variant.thumbnail,
         expectedQty: variant.expectedQty,
-        countedQty: nextQty
+        alreadyCounted,
+        addQty: 1
       };
     } else {
-      const prev = state.session.unknown[code] ? Number(state.session.unknown[code].qty) || 0 : 0;
-      const nextQty = prev + 1;
-      state.session.unknown[code] = { qty: nextQty, lastScannedAt: now };
-      saveSession();
-
+      const alreadyCounted = state.session.unknown[code] ? Number(state.session.unknown[code].qty) || 0 : 0;
       playErrorBeep();
       flashScanner(false);
 
-      state.lastScanned = {
+      state.pendingScan = {
         isUnknown: true,
         barcode: code,
         printName: "Unknown Barcode",
         size: "Not in inventory.json",
         thumbnail: "",
         expectedQty: 0,
-        countedQty: nextQty
+        alreadyCounted,
+        addQty: 1
       };
     }
 
     renderAll();
+  }
+
+  function acceptPendingScan() {
+    if (!state.pendingScan) return;
+    const pending = state.pendingScan;
+    const now = Date.now();
+    const qtyToAdd = Math.max(1, Number(pending.addQty) || 1);
+
+    const bucket = pending.isUnknown ? state.session.unknown : state.session.counts;
+    const prev = bucket[pending.barcode] ? Number(bucket[pending.barcode].qty) || 0 : 0;
+    const nextQty = prev + qtyToAdd;
+    bucket[pending.barcode] = { qty: nextQty, lastScannedAt: now };
+    saveSession();
+
+    state.lastBarcodeValue = pending.barcode;
+    state.lastBarcodeAt = now;
+    state.lastAnyScanAt = now;
+
+    state.lastScanned = {
+      isUnknown: pending.isUnknown,
+      barcode: pending.barcode,
+      printName: pending.printName,
+      size: pending.size,
+      thumbnail: pending.thumbnail,
+      expectedQty: pending.expectedQty,
+      countedQty: nextQty
+    };
+    state.pendingScan = null;
+
+    renderAll();
+    resumeScanner();
+  }
+
+  function cancelPendingScan() {
+    if (!state.pendingScan) return;
+    const now = Date.now();
+    state.lastBarcodeValue = state.pendingScan.barcode;
+    state.lastBarcodeAt = now;
+    state.lastAnyScanAt = now;
+    state.pendingScan = null;
+    renderAll();
+    resumeScanner();
   }
 
   // ---------- Rendering ----------
@@ -790,6 +831,46 @@
   }
 
   function renderLastScanned() {
+    // Pending confirmation card takes priority over last accepted summary
+    if (state.pendingScan) {
+      const item = state.pendingScan;
+      const thumb = item.thumbnail ? escapeHtml(item.thumbnail) : FALLBACK_THUMB;
+      els.lastScannedCard.classList.add("is-pending");
+      els.lastScannedCard.classList.toggle("is-unknown", Boolean(item.isUnknown));
+      els.lastScannedCard.hidden = false;
+
+      const subLine = item.isUnknown
+        ? `Barcode ${escapeHtml(item.barcode)} · Already counted: ${item.alreadyCounted}`
+        : `${escapeHtml(item.size)} · Counted: ${item.alreadyCounted} / Expected: ${item.expectedQty}`;
+
+      els.lastScannedCard.innerHTML = `
+        <div class="last-scanned-row">
+          <img
+            class="thumb-sm"
+            src="${thumb}"
+            alt="${escapeHtml(item.printName)}"
+            onerror="this.onerror=null;this.src='${FALLBACK_THUMB}';"
+          />
+          <div class="last-scanned-body">
+            <div class="last-scanned-kicker">${item.isUnknown ? "Unlisted Barcode — Confirm?" : "Scanned — Tap Accept"}</div>
+            <div class="last-scanned-title">${escapeHtml(item.printName)}</div>
+            <div class="last-scanned-sub">${subLine}</div>
+          </div>
+          <div class="stepper">
+            <button type="button" class="step-btn" data-pending-step="-1" aria-label="Decrease quantity to add">&minus;</button>
+            <span class="step-count">+${item.addQty}</span>
+            <button type="button" class="step-btn is-plus" data-pending-step="1" aria-label="Increase quantity to add">+</button>
+          </div>
+        </div>
+        <div class="pending-actions">
+          <button type="button" class="btn-secondary" data-action="cancel-scan">Cancel</button>
+          <button type="button" class="btn-primary-emerald" data-action="accept-scan">Accept (+${item.addQty})</button>
+        </div>
+      `;
+      return;
+    }
+
+    els.lastScannedCard.classList.remove("is-pending");
     if (!state.lastScanned) {
       els.lastScannedCard.hidden = true;
       return;
@@ -808,7 +889,7 @@
           onerror="this.onerror=null;this.src='${FALLBACK_THUMB}';"
         />
         <div class="last-scanned-body">
-          <div class="last-scanned-kicker">${item.isUnknown ? "Unlisted Barcode" : "Recorded In Stock"}</div>
+          <div class="last-scanned-kicker">${item.isUnknown ? "Recorded (Unlisted)" : "Accepted In Stock"}</div>
           <div class="last-scanned-title">${escapeHtml(item.printName)}</div>
           <div class="last-scanned-sub">
             ${escapeHtml(item.size)} · ${item.isUnknown ? escapeHtml(item.barcode) : `Expected ${item.expectedQty}`}
@@ -917,7 +998,7 @@
 
       rows.sort((a, b) => b.ts - a.ts);
       if (rows.length === 0) {
-        els.listArea.innerHTML = `<div class="empty-note">Ready to scan. Point your iPhone upright at a vertical barcode — each scan will beep and add +1 automatically.</div>`;
+        els.listArea.innerHTML = `<div class="empty-note">Ready to scan. Point your iPhone upright at a vertical barcode — it will beep and pause for you to tap Accept.</div>`;
         return;
       }
       els.listArea.innerHTML = rows
@@ -1310,10 +1391,10 @@
     els.startCameraBtn.hidden = !showStartBtn;
 
     if (scanning && !paused) {
-      els.scannerStateLabel.textContent = "Rapid scan active…";
+      els.scannerStateLabel.textContent = "Ready to scan…";
       els.toggleCameraBtn.textContent = "Pause";
     } else if (scanning && paused) {
-      els.scannerStateLabel.textContent = "Paused";
+      els.scannerStateLabel.textContent = state.pendingScan ? "Tap Accept or Cancel" : "Paused";
       els.toggleCameraBtn.textContent = "Resume";
     } else {
       els.scannerStateLabel.textContent = "Camera off";
@@ -1715,10 +1796,12 @@
     const confirmed = window.confirm("Clear all counted quantities and start a fresh stock take?");
     if (!confirmed) return;
     state.session = { startedAt: new Date().toISOString(), counts: {}, unknown: {} };
+    state.pendingScan = null;
     state.lastScanned = null;
     state.lastBarcodeValue = "";
     saveSession();
     renderAll();
+    resumeScanner();
     showStatus("Stock take reset — ready for a fresh count.");
   });
 
@@ -1744,8 +1827,36 @@
     renderAll();
   });
 
-  // Delegated +/- stepper clicks on both the Last Scanned card and List Area
+  // Delegated clicks on both the Pending/Last Scanned card and List Area
   function handleStepperClick(event) {
+    const actionEl = event.target.closest("[data-action]");
+    if (actionEl) {
+      ensureAudioUnlocked();
+      const action = actionEl.getAttribute("data-action");
+      if (action === "accept-scan") {
+        acceptPendingScan();
+        return;
+      }
+      if (action === "cancel-scan") {
+        cancelPendingScan();
+        return;
+      }
+      if (action === "show-all") {
+        state.showAllRows = true;
+        renderAll();
+        return;
+      }
+    }
+
+    const pendingStepBtn = event.target.closest("[data-pending-step]");
+    if (pendingStepBtn && state.pendingScan) {
+      ensureAudioUnlocked();
+      const delta = parseInt(pendingStepBtn.getAttribute("data-pending-step"), 10) || 0;
+      state.pendingScan.addQty = Math.max(1, (Number(state.pendingScan.addQty) || 1) + delta);
+      renderLastScanned();
+      return;
+    }
+
     const stepBtn = event.target.closest("[data-step]");
     if (stepBtn) {
       ensureAudioUnlocked();
@@ -1753,12 +1864,6 @@
       const barcode = stepBtn.getAttribute("data-barcode");
       const isUnknown = stepBtn.getAttribute("data-unknown") === "1";
       adjustCount(barcode, delta, isUnknown, delta > 0);
-      return;
-    }
-    const actionBtn = event.target.closest("[data-action='show-all']");
-    if (actionBtn) {
-      state.showAllRows = true;
-      renderAll();
     }
   }
 
@@ -1770,7 +1875,7 @@
     if (document.visibilityState === "hidden") {
       if (state.isCameraRunning) stopScannerCleanly();
     } else if (document.visibilityState === "visible") {
-      if (!state.userManuallyPaused) startScanner();
+      if (!state.userManuallyPaused && !state.pendingScan) startScanner();
     }
   });
 
